@@ -396,7 +396,7 @@ struct TimerPayload {
 ///
 /// # Errors
 ///
-/// Returns [`Error::InvalidMetadata`] when a key is not a valid HTTP token or
+/// Returns [`Error::InvalidBaggage`] when a key is not a valid HTTP token or
 /// the encoded baggage exceeds the W3C size limits. The header map is left
 /// unchanged in that case.
 ///
@@ -513,7 +513,7 @@ mod tests {
         let mut headers = http::HeaderMap::new();
         assert!(matches!(
             set_baggage_header(&mut headers, [("bad key", "v")]),
-            Err(Error::InvalidMetadata)
+            Err(Error::InvalidBaggage(_))
         ));
         assert!(headers.is_empty());
     }

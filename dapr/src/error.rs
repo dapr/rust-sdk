@@ -38,6 +38,12 @@ pub enum Error {
     /// A value supplied as gRPC metadata (e.g. the `dapr-api-token` header)
     /// contained characters that are not legal in HTTP/2 metadata.
     InvalidMetadata,
+    /// W3C baggage failed validation (see
+    /// [`crate::client::baggage::encode_baggage`]). The wrapped string says
+    /// what was rejected: an empty or non-token key (the key is included),
+    /// too many entries, or an encoded size over the limit. Values are never
+    /// included.
+    InvalidBaggage(String),
 }
 
 impl Display for Error {

@@ -83,7 +83,7 @@ impl ApiTokenInterceptor {
     ///
     /// # Errors
     ///
-    /// Returns [`crate::error::Error::InvalidMetadata`] when a key is not a
+    /// Returns [`crate::error::Error::InvalidBaggage`] when a key is not a
     /// valid HTTP token or the encoded baggage exceeds the W3C size limits.
     ///
     /// # Examples
@@ -310,11 +310,11 @@ mod tests {
     fn interceptor_rejects_invalid_baggage() {
         assert!(matches!(
             ApiTokenInterceptor::new(None).with_baggage([("bad key", "v")]),
-            Err(crate::error::Error::InvalidMetadata)
+            Err(crate::error::Error::InvalidBaggage(_))
         ));
         assert!(matches!(
             ApiTokenInterceptor::new(None).with_baggage([("", "v")]),
-            Err(crate::error::Error::InvalidMetadata)
+            Err(crate::error::Error::InvalidBaggage(_))
         ));
     }
 

@@ -44,9 +44,10 @@ tokio::task_local! {
 ///
 /// # Errors
 ///
-/// Returns [`Error::InvalidMetadata`] when a key is empty or is not a valid
+/// Returns [`Error::InvalidBaggage`] when a key is empty or is not a valid
 /// HTTP token (RFC 7230 `tchar`s only), or when the result would exceed
-/// [`MAX_BAGGAGE_MEMBERS`] entries or [`MAX_BAGGAGE_BYTES`] bytes.
+/// [`MAX_BAGGAGE_MEMBERS`] entries or [`MAX_BAGGAGE_BYTES`] bytes. The
+/// message names the offending key, or the limit that was exceeded.
 ///
 /// # Examples
 ///
@@ -68,8 +69,21 @@ where
     let mut out = String::new();
     for (count, (key, value)) in entries.into_iter().enumerate() {
         let key = key.as_ref();
-        if count >= MAX_BAGGAGE_MEMBERS || key.is_empty() || !key.bytes().all(is_tchar) {
-            return Err(Error::InvalidMetadata);
+        if count >= MAX_BAGGAGE_MEMBERS {
+            return Err(Error::InvalidBaggage(format!(
+                "too many baggage entries: more than {MAX_BAGGAGE_MEMBERS} (W3C limit)"
+            )));
+        }
+        if key.is_empty() {
+            return Err(Error::InvalidBaggage(format!(
+                "baggage entry {count} has an empty key"
+            )));
+        }
+        if !key.bytes().all(is_tchar) {
+            return Err(Error::InvalidBaggage(format!(
+                "baggage key {key:?} is not a valid HTTP token \
+                 (allowed: ASCII letters, digits and !#$%&'*+-.^_`|~)"
+            )));
         }
         if count > 0 {
             out.push(',');
@@ -79,7 +93,10 @@ where
         percent_encode_into(value.as_ref(), &mut out);
     }
     if out.len() > MAX_BAGGAGE_BYTES {
-        return Err(Error::InvalidMetadata);
+        return Err(Error::InvalidBaggage(format!(
+            "encoded baggage is {} bytes, over the {MAX_BAGGAGE_BYTES}-byte W3C limit",
+            out.len()
+        )));
     }
     Ok(out)
 }
@@ -253,14 +270,37 @@ mod tests {
         assert_eq!(header, "k=a%20b%2Cc%3Bd%22e%5Cf%25g=h,utf8=caf%C3%A9");
     }
 
+    fn baggage_error(result: Result<String, Error>) -> String {
+        match result {
+            Err(Error::InvalidBaggage(msg)) => msg,
+            other => panic!("expected Error::InvalidBaggage, got {other:?}"),
+        }
+    }
+
     #[test]
     fn encode_rejects_invalid_keys() {
-        for key in ["", "has space", "comma,", "semi;", "eq=", "ünïcode"] {
-            assert!(
-                matches!(encode_baggage([(key, "v")]), Err(Error::InvalidMetadata)),
-                "key {key:?} should be rejected"
+        for key in ["has space", "comma,", "semi;", "eq=", "ünïcode"] {
+            let msg = baggage_error(encode_baggage([(key, "v")]));
+            assert_eq!(
+                msg,
+                format!(
+                    "baggage key {key:?} is not a valid HTTP token \
+                     (allowed: ASCII letters, digits and !#$%&'*+-.^_`|~)"
+                )
             );
         }
+    }
+
+    #[test]
+    fn encode_rejects_empty_key() {
+        let msg = baggage_error(encode_baggage([("ok", "v"), ("", "v")]));
+        assert_eq!(msg, "baggage entry 1 has an empty key");
+    }
+
+    #[test]
+    fn encode_error_does_not_leak_values() {
+        let msg = baggage_error(encode_baggage([("bad key", "secret-token")]));
+        assert!(!msg.contains("secret-token"), "{msg}");
     }
 
     #[test]
@@ -269,10 +309,16 @@ mod tests {
             .map(|i| (format!("k{i}"), "v"))
             .collect();
         assert!(encode_baggage(many[..MAX_BAGGAGE_MEMBERS].iter().cloned()).is_ok());
-        assert!(encode_baggage(many).is_err());
+        assert_eq!(
+            baggage_error(encode_baggage(many)),
+            "too many baggage entries: more than 64 (W3C limit)"
+        );
 
         let big = "x".repeat(MAX_BAGGAGE_BYTES);
-        assert!(encode_baggage([("k", big.as_str())]).is_err());
+        assert_eq!(
+            baggage_error(encode_baggage([("k", big.as_str())])),
+            "encoded baggage is 8194 bytes, over the 8192-byte W3C limit"
+        );
     }
 
     #[test]

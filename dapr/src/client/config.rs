@@ -176,7 +176,7 @@ impl ClientOptions {
     ///
     /// Values are percent-encoded when the client is built. Keys must be
     /// valid HTTP tokens; invalid keys make [`crate::Client::from_options`]
-    /// fail with [`Error::InvalidMetadata`]. To attach baggage to a single
+    /// fail with [`Error::InvalidBaggage`]. To attach baggage to a single
     /// call instead, see [`crate::client::baggage::scope`].
     pub fn with_baggage<I, K, V>(mut self, entries: I) -> Self
     where
