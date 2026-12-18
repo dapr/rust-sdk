@@ -40,6 +40,10 @@ pub const APP_API_TOKEN_ENV: &str = "APP_API_TOKEN";
 /// gRPC metadata key used to carry the Dapr API token.
 pub const API_TOKEN_METADATA_KEY: &str = "dapr-api-token";
 
+/// gRPC metadata key / HTTP header name used to carry W3C
+/// [Baggage](https://www.w3.org/TR/baggage/).
+pub const BAGGAGE_METADATA_KEY: &str = "baggage";
+
 /// Default gRPC port of the Dapr sidecar when no env var is set.
 pub const DEFAULT_DAPR_GRPC_PORT: u16 = 50001;
 
@@ -89,10 +93,12 @@ pub fn default_sidecar_address() -> String {
 /// let opts = ClientOptions::new()
 ///     .with_address("https://my-sidecar:443?tls=true")
 ///     .with_api_token("super-secret")
-///     .with_timeout(Duration::from_secs(10));
+///     .with_timeout(Duration::from_secs(10))
+///     .with_baggage([("userId", "alice")]);
 /// assert_eq!(opts.address(), "https://my-sidecar:443?tls=true");
 /// assert_eq!(opts.api_token(), Some("super-secret"));
 /// assert_eq!(opts.timeout(), Duration::from_secs(10));
+/// assert_eq!(opts.baggage(), [("userId".to_string(), "alice".to_string())]);
 /// ```
 #[derive(Debug, Clone)]
 #[non_exhaustive]
@@ -100,6 +106,7 @@ pub struct ClientOptions {
     address: String,
     api_token: Option<String>,
     timeout: Duration,
+    baggage: Vec<(String, String)>,
 }
 
 impl ClientOptions {
@@ -132,6 +139,7 @@ impl ClientOptions {
             address,
             api_token,
             timeout,
+            baggage: Vec::new(),
         })
     }
 
@@ -162,6 +170,27 @@ impl ClientOptions {
         self
     }
 
+    /// Set W3C [Baggage](https://www.w3.org/TR/baggage/) key/value pairs sent
+    /// as the `baggage` metadata entry on every outgoing call. Replaces any
+    /// previously-set baggage; pass an empty iterator to clear.
+    ///
+    /// Values are percent-encoded when the client is built. Keys must be
+    /// valid HTTP tokens; invalid keys make [`crate::Client::from_options`]
+    /// fail with [`Error::InvalidBaggage`]. To attach baggage to a single
+    /// call instead, see [`crate::client::baggage::scope`].
+    pub fn with_baggage<I, K, V>(mut self, entries: I) -> Self
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: Into<String>,
+        V: Into<String>,
+    {
+        self.baggage = entries
+            .into_iter()
+            .map(|(k, v)| (k.into(), v.into()))
+            .collect();
+        self
+    }
+
     /// The configured gRPC endpoint.
     pub fn address(&self) -> &str {
         &self.address
@@ -176,6 +205,11 @@ impl ClientOptions {
     pub fn timeout(&self) -> Duration {
         self.timeout
     }
+
+    /// The configured baggage key/value pairs (not yet encoded).
+    pub fn baggage(&self) -> &[(String, String)] {
+        &self.baggage
+    }
 }
 
 impl Default for ClientOptions {
@@ -189,6 +223,7 @@ impl Default for ClientOptions {
             api_token: read_optional_env(DAPR_API_TOKEN_ENV),
             timeout: read_timeout_env()
                 .unwrap_or_else(|_| Duration::from_secs(DEFAULT_CLIENT_TIMEOUT_SECONDS)),
+            baggage: Vec::new(),
         }
     }
 }
@@ -341,6 +376,16 @@ mod tests {
         assert_eq!(opts.address(), "http://override:1234");
         assert_eq!(opts.api_token(), Some("abc"));
         assert_eq!(opts.timeout(), Duration::from_secs(42));
+    }
+
+    #[test]
+    fn with_baggage_replaces_and_clears() {
+        let opts = ClientOptions::new()
+            .with_baggage([("a", "1")])
+            .with_baggage([("b", "2")]);
+        assert_eq!(opts.baggage(), [("b".to_string(), "2".to_string())]);
+        let none: [(&str, &str); 0] = [];
+        assert!(opts.with_baggage(none).baggage().is_empty());
     }
 
     #[test]

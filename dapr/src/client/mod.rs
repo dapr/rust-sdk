@@ -17,6 +17,7 @@ use tonic::service::interceptor::InterceptedService;
 use tonic::{Request, transport::Channel as TonicChannel};
 use tonic::{Status, Streaming};
 
+pub mod baggage;
 pub mod config;
 pub mod interceptor;
 mod search;
@@ -36,9 +37,10 @@ fn is_method_not_found(status: &tonic::Status) -> bool {
 }
 
 pub use config::{
-    API_TOKEN_METADATA_KEY, APP_API_TOKEN_ENV, ClientOptions, DAPR_API_TOKEN_ENV,
-    DAPR_CLIENT_TIMEOUT_SECONDS_ENV, DAPR_GRPC_ENDPOINT_ENV, DAPR_GRPC_PORT_ENV,
-    DEFAULT_CLIENT_TIMEOUT_SECONDS, DEFAULT_DAPR_GRPC_PORT, default_sidecar_address,
+    API_TOKEN_METADATA_KEY, APP_API_TOKEN_ENV, BAGGAGE_METADATA_KEY, ClientOptions,
+    DAPR_API_TOKEN_ENV, DAPR_CLIENT_TIMEOUT_SECONDS_ENV, DAPR_GRPC_ENDPOINT_ENV,
+    DAPR_GRPC_PORT_ENV, DEFAULT_CLIENT_TIMEOUT_SECONDS, DEFAULT_DAPR_GRPC_PORT,
+    default_sidecar_address,
 };
 pub use interceptor::{ApiTokenInterceptor, AppApiTokenLayer, AppApiTokenService};
 
@@ -1479,7 +1481,8 @@ pub type UnsubscribeConfigurationRequest = dapr_v1::UnsubscribeConfigurationRequ
 pub type TonicClient = dapr_v1::dapr_client::DaprClient<TonicChannel>;
 
 /// A tonic based gRPC client wrapped with an [`ApiTokenInterceptor`] that
-/// injects the configured `dapr-api-token` metadata on every outgoing call.
+/// injects the configured `dapr-api-token` and `baggage` metadata on every
+/// outgoing call.
 ///
 /// This is the type returned by [`Client::new`], [`Client::from_options`],
 /// and [`Client::connect_with_address`]. When the configured token is empty,
@@ -1550,7 +1553,8 @@ impl Client<TonicClientWithAuth> {
     /// ```
     pub async fn from_options(opts: ClientOptions) -> Result<Self, Error> {
         let address = opts.address().to_string();
-        let interceptor = ApiTokenInterceptor::try_new(opts.api_token().map(|s| s.to_string()))?;
+        let interceptor = ApiTokenInterceptor::try_new(opts.api_token().map(|s| s.to_string()))?
+            .with_baggage(opts.baggage().iter().map(|(k, v)| (k, v)))?;
 
         let sanitized_address = crate::error::sanitize_endpoint_for_diagnostics(&address);
         let endpoint = tonic::transport::Endpoint::from_shared(address.clone())

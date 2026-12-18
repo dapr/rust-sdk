@@ -1,4 +1,4 @@
-pub use http::DaprHttpServer;
+pub use http::{DaprHttpServer, baggage_from_headers, set_baggage_header};
 
 #[macro_use]
 pub mod actor;

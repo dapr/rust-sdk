@@ -11,9 +11,11 @@ use tokio::net::TcpListener;
 
 use super::super::client::{
     AppApiTokenLayer, TonicClient,
-    config::{DAPR_GRPC_PORT_ENV, DEFAULT_DAPR_GRPC_PORT},
+    baggage::{decode_baggage, encode_baggage},
+    config::{BAGGAGE_METADATA_KEY, DAPR_GRPC_PORT_ENV, DEFAULT_DAPR_GRPC_PORT},
 };
 use super::actor::runtime::{ActorRuntime, ActorTypeRegistration};
+use crate::error::Error;
 
 /// The Dapr HTTP server.
 ///
@@ -385,6 +387,65 @@ struct TimerPayload {
     data: Option<String>,
 }
 
+/// Set the W3C [`baggage`](https://www.w3.org/TR/baggage/) header on an
+/// HTTP header map, replacing any existing `baggage` header.
+///
+/// Use it to propagate baggage on outgoing HTTP requests (for example a
+/// `reqwest` or `hyper` call to the Dapr sidecar's HTTP API) or to add it to
+/// an axum response. An empty `entries` removes the header.
+///
+/// # Errors
+///
+/// Returns [`Error::InvalidBaggage`] when a key is not a valid HTTP token or
+/// the encoded baggage exceeds the W3C size limits. The header map is left
+/// unchanged in that case.
+///
+/// # Examples
+///
+/// ```
+/// use dapr::server::{baggage_from_headers, set_baggage_header};
+///
+/// let mut headers = http::HeaderMap::new();
+/// set_baggage_header(&mut headers, [("userId", "alice")]).unwrap();
+/// assert_eq!(headers["baggage"], "userId=alice");
+/// assert_eq!(
+///     baggage_from_headers(&headers),
+///     vec![("userId".to_string(), "alice".to_string())]
+/// );
+/// ```
+pub fn set_baggage_header<I, K, V>(headers: &mut http::HeaderMap, entries: I) -> Result<(), Error>
+where
+    I: IntoIterator<Item = (K, V)>,
+    K: AsRef<str>,
+    V: AsRef<str>,
+{
+    let encoded = encode_baggage(entries)?;
+    if encoded.is_empty() {
+        headers.remove(BAGGAGE_METADATA_KEY);
+        return Ok(());
+    }
+    let value = http::HeaderValue::try_from(encoded).map_err(|_| Error::InvalidMetadata)?;
+    headers.insert(BAGGAGE_METADATA_KEY, value);
+    Ok(())
+}
+
+/// Read the W3C [`baggage`](https://www.w3.org/TR/baggage/) key/value pairs
+/// from an HTTP header map, for example the headers of a request Dapr
+/// delivered to an axum handler.
+///
+/// Multiple `baggage` headers are combined in order. Values are
+/// percent-decoded and malformed entries are skipped; see
+/// [`decode_baggage`](crate::client::baggage::decode_baggage). Returns an
+/// empty `Vec` when the header is absent.
+pub fn baggage_from_headers(headers: &http::HeaderMap) -> Vec<(String, String)> {
+    headers
+        .get_all(BAGGAGE_METADATA_KEY)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(decode_baggage)
+        .collect()
+}
+
 fn dapr_grpc_port_from_env() -> u16 {
     std::env::var(DAPR_GRPC_PORT_ENV)
         .unwrap_or_else(|_| DEFAULT_DAPR_GRPC_PORT.to_string())
@@ -431,5 +492,84 @@ mod tests {
         with_env(DAPR_GRPC_PORT_ENV, Some("12345"), || {
             assert_eq!(dapr_grpc_port_from_env(), 12345);
         });
+    }
+
+    #[test]
+    fn set_baggage_header_replaces_and_clears() {
+        let mut headers = http::HeaderMap::new();
+        headers.append(BAGGAGE_METADATA_KEY, "old=1".parse().unwrap());
+        headers.append(BAGGAGE_METADATA_KEY, "old=2".parse().unwrap());
+        set_baggage_header(&mut headers, [("userId", "alice"), ("note", "a,b")]).unwrap();
+        assert_eq!(headers.get_all(BAGGAGE_METADATA_KEY).iter().count(), 1);
+        assert_eq!(headers[BAGGAGE_METADATA_KEY], "userId=alice,note=a%2Cb");
+
+        let none: [(&str, &str); 0] = [];
+        set_baggage_header(&mut headers, none).unwrap();
+        assert!(!headers.contains_key(BAGGAGE_METADATA_KEY));
+    }
+
+    #[test]
+    fn set_baggage_header_rejects_invalid_key() {
+        let mut headers = http::HeaderMap::new();
+        assert!(matches!(
+            set_baggage_header(&mut headers, [("bad key", "v")]),
+            Err(Error::InvalidBaggage(_))
+        ));
+        assert!(headers.is_empty());
+    }
+
+    // End-to-end check: an axum handler can read the baggage Dapr forwards
+    // and propagate it on its response.
+    #[tokio::test]
+    async fn axum_handler_reads_and_propagates_baggage() {
+        use axum::routing::get;
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        async fn handler(headers: http::HeaderMap) -> impl IntoResponse {
+            let baggage = baggage_from_headers(&headers);
+            let body = baggage
+                .iter()
+                .map(|(k, v)| format!("{k}:{v}"))
+                .collect::<Vec<_>>()
+                .join("|");
+            let mut out = http::HeaderMap::new();
+            set_baggage_header(&mut out, baggage).unwrap();
+            (out, body)
+        }
+
+        let app: Router = Router::new().route("/echo", get(handler));
+
+        let resp = app
+            .clone()
+            .oneshot(
+                http::Request::builder()
+                    .uri("/echo")
+                    .header(BAGGAGE_METADATA_KEY, "userId=alice;prop")
+                    .header(BAGGAGE_METADATA_KEY, "region=eu%20west")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()[BAGGAGE_METADATA_KEY],
+            "userId=alice,region=eu%20west"
+        );
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&body[..], b"userId:alice|region:eu west");
+
+        // No baggage header in, none out.
+        let resp = app
+            .oneshot(
+                http::Request::builder()
+                    .uri("/echo")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(!resp.headers().contains_key(BAGGAGE_METADATA_KEY));
     }
 }

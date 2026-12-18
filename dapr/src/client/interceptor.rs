@@ -1,8 +1,8 @@
-//! gRPC interceptors / tower layers for Dapr API tokens.
+//! gRPC interceptors / tower layers for Dapr API tokens and baggage.
 //!
 //! - [`ApiTokenInterceptor`] is an outbound [`tonic::service::Interceptor`]
-//!   that adds the configured `dapr-api-token` metadata to every request the
-//!   client makes. It is wired in automatically by
+//!   that adds the configured `dapr-api-token` and W3C `baggage` metadata to
+//!   every request the client makes. It is wired in automatically by
 //!   [`crate::Client::new`] / [`crate::Client::from_options`].
 //! - [`AppApiTokenLayer`] is an inbound [`tower::Layer`] that enforces the
 //!   `APP_API_TOKEN` env var on incoming gRPC requests against the
@@ -18,13 +18,20 @@ use tonic::{
 };
 use tower::{Layer, Service};
 
-use super::config::{API_TOKEN_METADATA_KEY, APP_API_TOKEN_ENV};
+use super::baggage;
+use super::config::{API_TOKEN_METADATA_KEY, APP_API_TOKEN_ENV, BAGGAGE_METADATA_KEY};
 
-/// Outbound interceptor that adds the Dapr API token metadata to each call.
+/// Outbound interceptor that adds the Dapr API token and W3C baggage metadata
+/// to each call.
 ///
-/// Construct via [`ApiTokenInterceptor::new`]. When the token is `None` or
-/// empty, the interceptor is a no-op, so it is safe to install
+/// Construct via [`ApiTokenInterceptor::new`] and optionally add baggage with
+/// [`ApiTokenInterceptor::with_baggage`]. When neither a token nor baggage is
+/// configured, the interceptor is a no-op, so it is safe to install
 /// unconditionally.
+///
+/// The `baggage` entry is chosen in this order: a `baggage` entry already on
+/// the request, then baggage from an enclosing [`baggage::scope`], then the
+/// baggage configured here.
 ///
 /// # Examples
 ///
@@ -37,6 +44,7 @@ use super::config::{API_TOKEN_METADATA_KEY, APP_API_TOKEN_ENV};
 #[derive(Clone, Debug, Default)]
 pub struct ApiTokenInterceptor {
     token: Option<MetadataValue<Ascii>>,
+    baggage: Option<MetadataValue<Ascii>>,
 }
 
 impl ApiTokenInterceptor {
@@ -63,12 +71,49 @@ impl ApiTokenInterceptor {
             Some(t) if !t.is_empty() => Some(t.parse()?),
             _ => None,
         };
-        Ok(Self { token })
+        Ok(Self {
+            token,
+            baggage: None,
+        })
+    }
+
+    /// Set the W3C baggage key/value pairs added as the `baggage` metadata
+    /// entry on each call, replacing any previous baggage. An empty iterator
+    /// clears it. See [`baggage::encode_baggage`] for the encoding rules.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::error::Error::InvalidBaggage`] when a key is not a
+    /// valid HTTP token or the encoded baggage exceeds the W3C size limits.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dapr::client::ApiTokenInterceptor;
+    ///
+    /// let interceptor = ApiTokenInterceptor::new(None)
+    ///     .with_baggage([("userId", "alice")])
+    ///     .unwrap();
+    /// assert!(interceptor.has_baggage());
+    /// ```
+    pub fn with_baggage<I, K, V>(mut self, entries: I) -> Result<Self, crate::error::Error>
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: AsRef<str>,
+        V: AsRef<str>,
+    {
+        self.baggage = baggage::to_metadata_value(entries)?;
+        Ok(self)
     }
 
     /// Returns `true` when a non-empty token has been configured.
     pub fn has_token(&self) -> bool {
         self.token.is_some()
+    }
+
+    /// Returns `true` when client-wide baggage has been configured.
+    pub fn has_baggage(&self) -> bool {
+        self.baggage.is_some()
     }
 }
 
@@ -78,6 +123,11 @@ impl tonic::service::Interceptor for ApiTokenInterceptor {
             request
                 .metadata_mut()
                 .insert(API_TOKEN_METADATA_KEY, token.clone());
+        }
+        if !request.metadata().contains_key(BAGGAGE_METADATA_KEY)
+            && let Some(value) = baggage::scoped_baggage().or_else(|| self.baggage.clone())
+        {
+            request.metadata_mut().insert(BAGGAGE_METADATA_KEY, value);
         }
         Ok(request)
     }
@@ -233,6 +283,78 @@ mod tests {
             ApiTokenInterceptor::try_new(Some("bad\nvalue".to_string())),
             Err(crate::error::Error::InvalidMetadata)
         ));
+    }
+
+    #[test]
+    fn interceptor_injects_baggage_next_to_token() {
+        let mut interceptor = ApiTokenInterceptor::new(Some("abc".to_string()))
+            .with_baggage([("userId", "alice"), ("note", "a b")])
+            .unwrap();
+        let req = interceptor.call(Request::new(())).unwrap();
+        assert_eq!(req.metadata().get(API_TOKEN_METADATA_KEY).unwrap(), "abc");
+        assert_eq!(
+            req.metadata().get(BAGGAGE_METADATA_KEY).unwrap(),
+            "userId=alice,note=a%20b"
+        );
+    }
+
+    #[test]
+    fn interceptor_without_baggage_adds_no_baggage() {
+        let mut interceptor = ApiTokenInterceptor::new(Some("abc".to_string()));
+        assert!(!interceptor.has_baggage());
+        let req = interceptor.call(Request::new(())).unwrap();
+        assert!(req.metadata().get(BAGGAGE_METADATA_KEY).is_none());
+    }
+
+    #[test]
+    fn interceptor_rejects_invalid_baggage() {
+        assert!(matches!(
+            ApiTokenInterceptor::new(None).with_baggage([("bad key", "v")]),
+            Err(crate::error::Error::InvalidBaggage(_))
+        ));
+        assert!(matches!(
+            ApiTokenInterceptor::new(None).with_baggage([("", "v")]),
+            Err(crate::error::Error::InvalidBaggage(_))
+        ));
+    }
+
+    #[test]
+    fn interceptor_keeps_baggage_already_on_request() {
+        let mut interceptor = ApiTokenInterceptor::new(None)
+            .with_baggage([("client", "default")])
+            .unwrap();
+        let mut req = Request::new(());
+        req.metadata_mut()
+            .insert(BAGGAGE_METADATA_KEY, "per=call".parse().unwrap());
+        let req = interceptor.call(req).unwrap();
+        assert_eq!(
+            req.metadata().get(BAGGAGE_METADATA_KEY).unwrap(),
+            "per=call"
+        );
+    }
+
+    #[tokio::test]
+    async fn scoped_baggage_overrides_client_baggage() {
+        let mut interceptor = ApiTokenInterceptor::new(None)
+            .with_baggage([("client", "default")])
+            .unwrap();
+        let mut scoped = interceptor.clone();
+        let req = baggage::scope([("userId", "bob")], async move {
+            scoped.call(Request::new(())).unwrap()
+        })
+        .unwrap()
+        .await;
+        assert_eq!(
+            req.metadata().get(BAGGAGE_METADATA_KEY).unwrap(),
+            "userId=bob"
+        );
+
+        // Outside the scope the client-wide baggage applies again.
+        let req = interceptor.call(Request::new(())).unwrap();
+        assert_eq!(
+            req.metadata().get(BAGGAGE_METADATA_KEY).unwrap(),
+            "client=default"
+        );
     }
 
     #[test]
