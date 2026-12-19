@@ -36,6 +36,8 @@ These examples demonstrate how to use the Dapr Rust SDK.
   * Retrieves secrets in bulk from a local secret store
 * [workflow](src/workflow)
   * Demonstrates registering, running, waiting for, and purging a workflow
+* [workflow-compensation](src/workflow-compensation)
+  * Demonstrates undoing completed activities in reverse order when a later activity fails
 * [workflow-history-propagation](src/workflow-history-propagation)
   * Demonstrates propagating workflow history to child workflows and activities
 * [workflow-parallel](src/workflow-parallel)
