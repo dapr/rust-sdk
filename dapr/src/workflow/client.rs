@@ -276,7 +276,11 @@ impl WorkflowClient {
     /// List workflow instance IDs, one page at a time.
     ///
     /// Use [`ListInstanceIdsOptions::with_instance_id_prefix`] to list the runs of a schedule:
-    /// their IDs start with `<schedule name>_`.
+    /// their IDs start with `<schedule name>_<owner>_`. The run ID that
+    /// [`WorkflowClient::trigger_workflow_schedule`] returns holds the owner.
+    ///
+    /// A page can hold fewer IDs than the page size, or none, while more remain, so keep
+    /// requesting pages until the continuation token is `None`.
     ///
     /// # Arguments
     ///
@@ -285,7 +289,7 @@ impl WorkflowClient {
         &mut self,
         options: ListInstanceIdsOptions,
     ) -> Result<InstanceIdPage> {
-        self.inner.list_instance_ids(options).await
+        list_instance_ids_impl(&mut self.inner, options).await
     }
 
     /// Terminate a workflow instance.
@@ -574,7 +578,7 @@ impl WorkflowSchedulingClient {
         &mut self,
         options: ListInstanceIdsOptions,
     ) -> Result<InstanceIdPage> {
-        self.inner.list_instance_ids(options).await
+        list_instance_ids_impl(&mut self.inner, options).await
     }
 
     /// Terminate a workflow instance.
@@ -776,6 +780,20 @@ async fn purge_workflow_state_by_filter_impl(
     client
         .purge_orchestrations_by_filter(filter, recursive)
         .await
+}
+
+async fn list_instance_ids_impl(
+    client: &mut TaskHubGrpcClient,
+    options: ListInstanceIdsOptions,
+) -> Result<InstanceIdPage> {
+    let prefix = options.instance_id_prefix.clone();
+    let mut page = client.list_instance_ids(options).await?;
+    // A runtime older than Dapr 1.20 ignores the prefix and lists every instance.
+    if let Some(prefix) = prefix {
+        page.instance_ids
+            .retain(|id| id.starts_with(prefix.as_str()));
+    }
+    Ok(page)
 }
 
 async fn create_workflow_schedule_impl(

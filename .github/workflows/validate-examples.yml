@@ -308,9 +308,11 @@ jobs:
           docker ps -a
 
       - name: Check Example
-        # workflow-schedule needs Dapr 1.20, which no release has yet: only a runtime built from
-        # master does. Any other DAPR_REF is labelled edge too, so gate on the ref itself.
-        if: matrix.examples != 'workflow-schedule' || env.DAPR_REF == 'master'
+        # workflow-schedule needs Dapr 1.20 or later: a runtime built from master, or a release
+        # that is not 1.1x. Any other DAPR_REF is labelled edge too, so gate on the ref itself.
+        if: >-
+          matrix.examples != 'workflow-schedule' || env.DAPR_REF == 'master' ||
+          (env.DAPR_REF == '' && !startsWith(env.DAPR_RUNTIME_VERSION, '1.1'))
         run: |
           cd examples
           ./validate.sh ${{ matrix.examples }}
