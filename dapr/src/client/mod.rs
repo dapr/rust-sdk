@@ -19,6 +19,8 @@ use tonic::{Status, Streaming};
 
 pub mod config;
 pub mod interceptor;
+#[cfg(test)]
+mod lock_tests;
 mod search;
 mod vector;
 
@@ -533,6 +535,120 @@ impl<T: DaprInterface> Client<T> {
         self.0.unsubscribe_configuration(request).await
     }
 
+    /// Try to acquire a distributed lock (alpha).
+    ///
+    /// Calls the Dapr `TryLockAlpha1` API, which may change in future Dapr
+    /// releases.
+    ///
+    /// # Arguments
+    ///
+    /// * `request` - The [`TryLockRequest`]:
+    ///   * `store_name` - Name of the configured `lock.*` component.
+    ///   * `resource_id` - Key of the resource to protect. By default the
+    ///     sidecar scopes it to the calling app ID, so different apps do not
+    ///     contend for the same key.
+    ///   * `lock_owner` - Identifies this acquisition attempt. Use a fresh,
+    ///     unique value per attempt and pass the same value to
+    ///     [`Client::unlock`] to release the lock.
+    ///   * `expiry_in_seconds` - Positive lease length. The lock is released
+    ///     automatically when it expires, even if it is never unlocked.
+    ///
+    /// The response's `success` is `false` when another owner holds the lock.
+    /// This is ordinary contention, not an error.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::GrpcError`] when the sidecar rejects the request (for
+    /// example an unknown store, an empty identifier or a non-positive
+    /// expiry) or the lock store fails.
+    ///
+    /// # Examples
+    ///
+    /// Generating the owner with `Uuid::new_v4` requires the `uuid` crate with
+    /// its `v4` feature enabled.
+    ///
+    /// ```no_run
+    /// # async fn run() -> Result<(), dapr::error::Error> {
+    /// use dapr::client::TryLockRequest;
+    ///
+    /// let mut client = dapr::Client::new().await?;
+    /// let lock_owner = uuid::Uuid::new_v4().to_string();
+    /// let response = client
+    ///     .try_lock(TryLockRequest {
+    ///         store_name: "lockstore".to_string(),
+    ///         resource_id: "order-1234".to_string(),
+    ///         lock_owner: lock_owner.clone(),
+    ///         expiry_in_seconds: 30,
+    ///     })
+    ///     .await?;
+    /// if !response.success {
+    ///     println!("lock held by another owner");
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn try_lock(&mut self, request: TryLockRequest) -> Result<TryLockResponse, Error> {
+        self.0.try_lock(request).await
+    }
+
+    /// Release a distributed lock (alpha).
+    ///
+    /// Calls the Dapr `UnlockAlpha1` API.
+    ///
+    /// # Arguments
+    ///
+    /// * `request` - The [`UnlockRequest`] with the same `store_name`,
+    ///   `resource_id` and `lock_owner` used by the successful
+    ///   [`Client::try_lock`] call. Only that owner can release the lock.
+    ///
+    /// The response's raw `status` is passed through unchanged:
+    ///
+    /// * `0` - Success: the lock was released.
+    /// * `1` - The lock does not exist (never acquired or already expired).
+    /// * `2` - The lock belongs to another owner and was not released.
+    /// * `3` - The lock store reported an internal error.
+    ///
+    /// Compare the raw value or convert it with
+    /// [`Status::try_from`](crate::dapr::proto::runtime::v1::unlock_response::Status).
+    /// Avoid `UnlockResponse::status()`, which maps unknown values to
+    /// `Success`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::GrpcError`] when the sidecar rejects the request (for
+    /// example an unknown store or an empty identifier) or the lock store
+    /// fails.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # async fn run(lock_owner: String) -> Result<(), dapr::error::Error> {
+    /// use dapr::client::UnlockRequest;
+    /// use dapr::dapr::proto::runtime::v1::unlock_response::Status as UnlockStatus;
+    ///
+    /// // `lock_owner` is the value used by the successful `try_lock`.
+    /// let mut client = dapr::Client::new().await?;
+    /// let response = client
+    ///     .unlock(UnlockRequest {
+    ///         store_name: "lockstore".to_string(),
+    ///         resource_id: "order-1234".to_string(),
+    ///         lock_owner,
+    ///     })
+    ///     .await?;
+    /// match UnlockStatus::try_from(response.status) {
+    ///     Ok(UnlockStatus::Success) => println!("released"),
+    ///     Ok(UnlockStatus::LockDoesNotExist) => println!("not held, possibly expired"),
+    ///     Ok(UnlockStatus::LockBelongsToOthers) => println!("held by another owner"),
+    ///     Ok(UnlockStatus::InternalError) => println!("lock store error"),
+    ///     Err(_) => println!("unknown unlock status {}", response.status),
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn unlock(&mut self, request: UnlockRequest) -> Result<UnlockResponse, Error> {
+        self.0.unlock(request).await
+    }
+
     /// Encrypt binary data using Dapr. returns `Vec<StreamPayload>` to be used in decrypt method
     ///
     /// # Arguments
@@ -784,6 +900,15 @@ pub trait DaprInterface: Sized + Send {
         &mut self,
         request: UnsubscribeConfigurationRequest,
     ) -> Result<UnsubscribeConfigurationResponse, Error>;
+
+    // Defaults keep external implementations compiling; they never fabricate
+    // a lock result.
+    async fn try_lock(&mut self, _request: TryLockRequest) -> Result<TryLockResponse, Error> {
+        Err(Status::unimplemented("try_lock not implemented").into())
+    }
+    async fn unlock(&mut self, _request: UnlockRequest) -> Result<UnlockResponse, Error> {
+        Err(Status::unimplemented("unlock not implemented").into())
+    }
 
     async fn encrypt(&mut self, payload: Vec<EncryptRequest>)
     -> Result<Vec<StreamPayload>, Status>;
@@ -1056,6 +1181,23 @@ macro_rules! impl_dapr_interface_for {
             ) -> Result<UnsubscribeConfigurationResponse, Error> {
                 Ok(self
                     .unsubscribe_configuration(Request::new(request))
+                    .await?
+                    .into_inner())
+            }
+
+            async fn try_lock(
+                &mut self,
+                request: TryLockRequest,
+            ) -> Result<TryLockResponse, Error> {
+                Ok(self
+                    .try_lock_alpha1(Request::new(request))
+                    .await?
+                    .into_inner())
+            }
+
+            async fn unlock(&mut self, request: UnlockRequest) -> Result<UnlockResponse, Error> {
+                Ok(self
+                    .unlock_alpha1(Request::new(request))
                     .await?
                     .into_inner())
             }
@@ -1589,6 +1731,18 @@ impl Client<TonicClientWithAuth> {
 
 /// A response from unsubscribing from configuration changes
 pub type UnsubscribeConfigurationResponse = dapr_v1::UnsubscribeConfigurationResponse;
+
+/// A request to try to acquire a distributed lock (alpha)
+pub type TryLockRequest = dapr_v1::TryLockRequest;
+
+/// A response from trying to acquire a distributed lock (alpha)
+pub type TryLockResponse = dapr_v1::TryLockResponse;
+
+/// A request to release a distributed lock (alpha)
+pub type UnlockRequest = dapr_v1::UnlockRequest;
+
+/// A response from releasing a distributed lock (alpha)
+pub type UnlockResponse = dapr_v1::UnlockResponse;
 
 /// Encryption gRPC request
 pub type EncryptRequest = crate::dapr::proto::runtime::v1::EncryptRequest;
