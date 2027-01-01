@@ -20,6 +20,8 @@ These examples demonstrate how to use the Dapr Rust SDK.
   * Sends a request to the Dapr conversation alpha2 echo component
 * [crypto](src/crypto)
   * Demonstrates Dapr cryptography operations
+* [distributed-lock](src/distributed-lock)
+  * Acquires, contends for, releases and reacquires a distributed lock (alpha)
 * [invoke/grpc](src/invoke/grpc)
   * Demonstrates service invocation over gRPC
 * [invoke/grpc-proxying](src/invoke/grpc-proxying)

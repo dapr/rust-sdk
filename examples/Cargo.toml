@@ -60,6 +60,10 @@ name = "crypto"
 path = "src/crypto/main.rs"
 
 [[example]]
+name = "distributed-lock"
+path = "src/distributed-lock/main.rs"
+
+[[example]]
 name = "invoke-grpc-client"
 path = "src/invoke/grpc/client.rs"
 
